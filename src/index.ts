@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
-// Allow self-signed certificates for local Keyboard Maestro servers
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+// NETSEC P2 (RFC-006): the upstream global `process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"`
+// was REMOVED here. TLS validation is no longer disabled process-wide; certificate
+// validation is bypassed ONLY for the loopback self-signed KM cert, inside
+// src/security.ts (scoped https.Agent), and non-loopback egress is refused.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -33,6 +35,12 @@ import {
   getConfigState,
   CONFIG_PATHS,
 } from "./config-manager.js";
+import {
+  httpGet,
+  assertLoopbackHost,
+  isMacroAllowed,
+  auditTrigger,
+} from "./security.js";
 
 // Get __dirname equivalent in ESM
 const __filename = fileURLToPath(import.meta.url);
@@ -62,7 +70,7 @@ export function getMachines(): MachineConfig[] {
     const password = process.env.KM_PASSWORD;
 
     if (host && username && password) {
-      return [
+      const single: MachineConfig[] = [
         {
           name: process.env.KM_NAME || host,
           host,
@@ -74,18 +82,22 @@ export function getMachines(): MachineConfig[] {
           saveClipboardMacroUid: process.env.KM_SAVE_CLIPBOARD_MACRO_UID || SAVE_CLIPBOARD_MACRO_UID,
         },
       ];
+      // NETSEC P2: refuse non-loopback at config load (Phase 1 = same-Mac only).
+      single.forEach((m) => assertLoopbackHost(m.host));
+      return single;
     }
 
     return [];
   }
 
+  let list: MachineConfig[];
   try {
     const parsed = JSON.parse(machinesEnv);
     if (!Array.isArray(parsed)) {
       console.error("KM_MACHINES must be a JSON array");
       return [];
     }
-    return parsed.map((m: MachineConfig) => ({
+    list = parsed.map((m: MachineConfig) => ({
       name: m.name || "unnamed",
       host: m.host,
       port: m.port || 4490,
@@ -99,6 +111,10 @@ export function getMachines(): MachineConfig[] {
     console.error("Failed to parse KM_MACHINES:", e);
     return [];
   }
+  // NETSEC P2: refuse non-loopback at config load (Phase 1 = same-Mac only).
+  // Outside the try so a non-loopback host errors out hard (not swallowed as a parse error).
+  list.forEach((m) => assertLoopbackHost(m.host));
+  return list;
 }
 
 // Build the base URL for a machine
@@ -148,11 +164,8 @@ export async function listMacros(
   const url = `https://${machine.host}:${httpsPort}/authenticated.html`;
 
   try {
-    const response = await fetch(url, {
-      method: "GET",
-      headers: {
-        Authorization: getAuthHeader(machine),
-      },
+    const response = await httpGet(url, {
+      Authorization: getAuthHeader(machine),
     });
 
     if (!response.ok) {
@@ -168,7 +181,7 @@ export async function listMacros(
       };
     }
 
-    const html = await response.text();
+    const html = response.body;
 
     // Parse the HTML to extract macros from the Protected Macros section
     // Macros are in <option> tags within <optgroup> tags:
@@ -220,8 +233,24 @@ export async function listMacros(
 export async function triggerMacro(
   machine: MachineConfig,
   macro: string,
-  value?: string
+  value?: string,
+  tool: string = "trigger_macro"
 ): Promise<{ success: boolean; message: string; result?: string }> {
+  // NETSEC P1 (PRIMARY control, fail-closed): triggerMacro is the single chokepoint
+  // every trigger path routes through (trigger_macro, trigger_macro_on_all,
+  // get_clipboard_result, trigger_and_capture). Reject anything that is not an exact
+  // macro UID on KM_MACRO_ALLOWLIST. Empty/unset allowlist ⇒ reject ALL. Phase-1 is
+  // UID-only — a name-based `macro` will not match a UID allowlist and is rejected.
+  if (!isMacroAllowed(macro)) {
+    await auditTrigger({ tool, macro, value, decision: "deny", success: false });
+    return {
+      success: false,
+      message:
+        `NETSEC P1: macro "${macro}" is not on KM_MACRO_ALLOWLIST (fail-closed). ` +
+        `Phase 1 permits only allowlisted macro UIDs (exact match).`,
+    };
+  }
+
   // Use authenticated HTTPS endpoint to access both public and protected macros
   const httpsPort = machine.port + 1;
   const params = new URLSearchParams({ macro });
@@ -232,31 +261,33 @@ export async function triggerMacro(
   const url = `https://${machine.host}:${httpsPort}/authenticatedaction.html?${params.toString()}`;
 
   try {
-    const response = await fetch(url, {
-      method: "GET",
-      headers: {
-        Authorization: getAuthHeader(machine),
-      },
+    // NETSEC P2: loopback-only egress + scoped TLS (no global cert-validation disable).
+    const response = await httpGet(url, {
+      Authorization: getAuthHeader(machine),
     });
 
     if (response.ok) {
-      const responseBody = await response.text();
+      const responseBody = response.body;
+      await auditTrigger({ tool, macro, value, decision: "allow", success: true });
       return {
         success: true,
         message: `Macro "${macro}" triggered successfully on ${machine.name}`,
         result: responseBody || undefined,
       };
     } else if (response.status === 401) {
+      await auditTrigger({ tool, macro, value, decision: "allow", success: false });
       return {
         success: false,
         message: `Authentication failed for ${machine.name}. Check username/password.`,
       };
     } else if (response.status === 403) {
+      await auditTrigger({ tool, macro, value, decision: "allow", success: false });
       return {
         success: false,
         message: `Access denied for ${machine.name}. The macro may not exist or may not be enabled.`,
       };
     } else {
+      await auditTrigger({ tool, macro, value, decision: "allow", success: false });
       return {
         success: false,
         message: `Failed to trigger macro on ${machine.name}: HTTP ${response.status}`,
@@ -265,6 +296,7 @@ export async function triggerMacro(
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Unknown error occurred";
+    await auditTrigger({ tool, macro, value, decision: "allow", success: false });
     return {
       success: false,
       message: `Failed to connect to ${machine.name} (${machine.host}:${machine.port}): ${message}`,
@@ -280,22 +312,15 @@ export async function fetchUrl(
   const baseUrl = getBaseUrl(machine);
   const url = path.startsWith("http") ? path : `${baseUrl}${path}`;
 
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      Authorization: getAuthHeader(machine),
-    },
-  });
-
-  const headers: Record<string, string> = {};
-  response.headers.forEach((value, key) => {
-    headers[key] = value;
+  // NETSEC P2: loopback-only egress + scoped TLS (refuses non-loopback hosts/URLs).
+  const response = await httpGet(url, {
+    Authorization: getAuthHeader(machine),
   });
 
   return {
     status: response.status,
-    headers,
-    body: await response.text(),
+    headers: response.headers,
+    body: response.body,
   };
 }
 
@@ -349,7 +374,9 @@ Or manually configure:
   const outputDir = machine.outputDir;
 
   // Trigger the save clipboard macro with our unique ID
-  const triggerResult = await triggerMacro(machine, macroUid, requestId);
+  // NETSEC P1: this Save-Clipboard UID must itself be on KM_MACRO_ALLOWLIST (it routes
+  // through the same triggerMacro chokepoint). NETSEC P3: attributed to get_clipboard_result.
+  const triggerResult = await triggerMacro(machine, macroUid, requestId, "get_clipboard_result");
 
   if (!triggerResult.success) {
     return {
@@ -1158,7 +1185,7 @@ Common patterns:
       }
 
       const results = await Promise.all(
-        machines.map((m) => triggerMacro(m, macro, value))
+        machines.map((m) => triggerMacro(m, macro, value, "trigger_macro_on_all"))
       );
 
       const summary = results
@@ -1308,7 +1335,7 @@ The macro runs first, then after a short delay the clipboard is captured and ret
       }
 
       // First trigger the macro
-      const triggerResult = await triggerMacro(machine, macro, value);
+      const triggerResult = await triggerMacro(machine, macro, value, "trigger_and_capture");
 
       if (!triggerResult.success) {
         return {
